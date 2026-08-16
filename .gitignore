@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.streamlit/
+check_api.py
+check_ecmwf.py
+compare_models.py
+snapshots/
