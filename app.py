@@ -13,6 +13,26 @@ from astral.moon import moonrise, moonset, phase
 TIMEZONE = "Asia/Tokyo"
 API_URL = "https://api.open-meteo.com/v1/forecast"
 
+
+# 予報キャッシュは従来どおり30分
+FORECAST_CACHE_SECONDS = 1800
+
+# Open-Meteo モデル更新メタデータ
+MODEL_META_BASE_URL = (
+    "https://api.open-meteo.com/data/"
+    "{model_id}/static/meta.json"
+)
+
+# 現在アプリで直接指定しているモデルの更新周期。
+# メタデータ取得時の妥当性確認にも使う。
+MODEL_EXPECTED_UPDATE_SECONDS = {
+    "jma_msm": 3 * 60 * 60,
+    "ecmwf_ifs": 6 * 60 * 60,
+}
+
+# Open-Meteoは更新反映後さらに10分待つことを推奨
+MODEL_UPDATE_SAFETY_MINUTES = 10
+
 # 最良窓として色を付ける最低ライン
 # 2モデルのうち晴れている方の平均総雲量が
 # この値以下なら候補として表示
@@ -61,7 +81,287 @@ region_by_spot = dict(
 # -----------------------------
 # API取得
 # -----------------------------
-@st.cache_data(ttl=1800, show_spinner=False)
+
+# -----------------------------
+# モデル更新メタデータ
+# -----------------------------
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_model_metadata(model_id):
+    # 使用中の予報データと同じモデルIDの
+    # Open-Meteo更新メタデータを取得する。
+    # 失敗しても雲予報本体は止めない。
+    try:
+        response = requests.get(
+            MODEL_META_BASE_URL.format(
+                model_id=model_id
+            ),
+            timeout=10,
+        )
+        response.raise_for_status()
+
+        data = response.json()
+
+        if not isinstance(data, dict):
+            return None
+
+        # 別系統の同名データを誤って表示しないため、
+        # 更新周期が大きく違う場合は採用しない。
+        expected = (
+            MODEL_EXPECTED_UPDATE_SECONDS.get(
+                model_id
+            )
+        )
+
+        actual = data.get(
+            "update_interval_seconds"
+        )
+
+        if (
+            expected is not None
+            and actual is not None
+        ):
+            try:
+                actual_value = float(actual)
+
+                if abs(
+                    actual_value - expected
+                ) > 60:
+                    return None
+
+            except (TypeError, ValueError):
+                return None
+
+        return data
+
+    except (
+        requests.RequestException,
+        ValueError,
+        TypeError,
+    ):
+        return None
+
+
+def epoch_to_local(value, tz):
+    if value is None:
+        return None
+
+    try:
+        return datetime.fromtimestamp(
+            float(value),
+            tz=ZoneInfo("UTC"),
+        ).astimezone(tz)
+
+    except (
+        TypeError,
+        ValueError,
+        OSError,
+    ):
+        return None
+
+
+def format_model_time(value):
+    if value is None:
+        return "—"
+
+    return (
+        f"{value.month}/{value.day} "
+        f"{value.strftime('%H:%M')}"
+    )
+
+
+def format_wait_time(target, now):
+    if target is None:
+        return ""
+
+    seconds = (
+        target - now
+    ).total_seconds()
+
+    if seconds <= 0:
+        return "今"
+
+    minutes = max(
+        1,
+        math.ceil(seconds / 60),
+    )
+
+    if minutes < 60:
+        return f"あと約{minutes}分"
+
+    hours = minutes // 60
+    rest = minutes % 60
+
+    if rest == 0:
+        return f"あと約{hours}時間"
+
+    return (
+        f"あと約{hours}時間"
+        f"{rest}分"
+    )
+
+
+def build_model_timing(
+    samples,
+    now,
+    tz,
+):
+    # 各地点のキャッシュ済み予報に記録した
+    # メタデータから、画面表示用の時刻を作る。
+    if not samples:
+        return None
+
+    fetched_times = []
+    valid = []
+
+    for sample in samples:
+        fetched_at = epoch_to_local(
+            sample.get("fetched_at_epoch"),
+            tz,
+        )
+
+        if fetched_at is not None:
+            fetched_times.append(fetched_at)
+
+        metadata = (
+            sample.get("metadata")
+            or {}
+        )
+
+        run_time = epoch_to_local(
+            metadata.get(
+                "last_run_initialisation_time"
+            ),
+            tz,
+        )
+
+        availability = epoch_to_local(
+            metadata.get(
+                "last_run_availability_time"
+            ),
+            tz,
+        )
+
+        try:
+            interval = float(
+                metadata.get(
+                    "update_interval_seconds"
+                )
+            )
+        except (TypeError, ValueError):
+            interval = None
+
+        if (
+            run_time is not None
+            and availability is not None
+            and interval is not None
+            and interval > 0
+        ):
+            valid.append({
+                "run_time": run_time,
+                "availability": availability,
+                "interval": interval,
+            })
+
+    latest_fetch = (
+        max(fetched_times)
+        if fetched_times
+        else None
+    )
+
+    if not valid:
+        return {
+            "run_text": "—",
+            "availability": None,
+            "latest_fetch": latest_fetch,
+            "next_run": None,
+            "next_availability": None,
+            "recheck": None,
+            "mixed": False,
+        }
+
+    latest = max(
+        valid,
+        key=lambda x: x["run_time"],
+    )
+
+    unique_runs = sorted({
+        item["run_time"]
+        for item in valid
+    })
+
+    mixed = len(unique_runs) > 1
+
+    if mixed:
+        run_text = (
+            f"{format_model_time(unique_runs[0])}"
+            "〜"
+            f"{format_model_time(unique_runs[-1])}"
+            "（地点間で混在）"
+        )
+    else:
+        run_text = format_model_time(
+            latest["run_time"]
+        )
+
+    interval_delta = timedelta(
+        seconds=latest["interval"]
+    )
+
+    next_run = (
+        latest["run_time"]
+        + interval_delta
+    )
+
+    # 実際の前回API反映時刻に更新周期を足す。
+    # モデル側の処理遅延もある程度織り込める。
+    next_availability = (
+        latest["availability"]
+        + interval_delta
+    )
+
+    model_ready = (
+        next_availability
+        + timedelta(
+            minutes=
+                MODEL_UPDATE_SAFETY_MINUTES
+        )
+    )
+
+    # 既存の30分キャッシュは変更しない。
+    # 新モデルが反映済みでもキャッシュ中なら
+    # 古い予報が返るため、遅い方を再確認目安にする。
+    cache_ready = (
+        latest_fetch
+        + timedelta(
+            seconds=
+                FORECAST_CACHE_SECONDS
+        )
+        if latest_fetch is not None
+        else None
+    )
+
+    if cache_ready is None:
+        recheck = model_ready
+    else:
+        recheck = max(
+            model_ready,
+            cache_ready,
+        )
+
+    return {
+        "run_text": run_text,
+        "availability":
+            latest["availability"],
+        "latest_fetch": latest_fetch,
+        "next_run": next_run,
+        "next_availability":
+            next_availability,
+        "recheck": recheck,
+        "mixed": mixed,
+    }
+
+
+@st.cache_data(ttl=FORECAST_CACHE_SECONDS, show_spinner=False)
 def fetch_forecast(
     latitude,
     longitude,
@@ -86,12 +386,27 @@ def fetch_forecast(
     )
     response.raise_for_status()
 
+    fetched_at_epoch = datetime.now(
+        ZoneInfo("UTC")
+    ).timestamp()
+
+    model_metadata = (
+        fetch_model_metadata(model_id)
+    )
+
     df = pd.DataFrame(
         response.json()["hourly"]
     )
 
     df["time"] = pd.to_datetime(
         df["time"]
+    )
+
+    df.attrs["fetched_at_epoch"] = (
+        fetched_at_epoch
+    )
+    df.attrs["model_metadata"] = (
+        model_metadata
     )
 
     return df
@@ -1177,6 +1492,15 @@ st.caption(
     "最良でも色を付けません。"
 )
 
+# 実データ取得後に内容を入れる。
+# 表示位置は全地点比較の上部に固定。
+model_timing_container = st.container()
+
+model_timing_samples = {
+    "MSM": [],
+    "ECMWF": [],
+}
+
 location_results = []
 all_hour_times = set()
 
@@ -1229,6 +1553,28 @@ with st.spinner(
                 api_start_date,
                 api_end_date,
             )
+
+            for model_name, model_df in [
+                ("MSM", msm_df),
+                ("ECMWF", ecmwf_df),
+            ]:
+                fetched_at_epoch = (
+                    model_df.attrs.get(
+                        "fetched_at_epoch"
+                    )
+                )
+
+                if fetched_at_epoch is not None:
+                    model_timing_samples[
+                        model_name
+                    ].append({
+                        "fetched_at_epoch":
+                            fetched_at_epoch,
+                        "metadata":
+                            model_df.attrs.get(
+                                "model_metadata"
+                            ),
+                    })
 
             msm_df = filter_night(
                 msm_df,
@@ -1340,6 +1686,97 @@ with st.spinner(
                 "rain_probability": None,
                 "score": None,
             })
+
+
+# -----------------------------
+# 使用中モデル時刻・次回更新
+# -----------------------------
+with model_timing_container:
+    st.markdown("#### 🕒 予報更新")
+
+    now_jst = datetime.now(tz)
+
+    for model_name in [
+        "MSM",
+        "ECMWF",
+    ]:
+        timing = build_model_timing(
+            model_timing_samples[
+                model_name
+            ],
+            now_jst,
+            tz,
+        )
+
+        if timing is None:
+            st.markdown(
+                f"**{model_name}**　"
+                "使用中 **—**"
+                " ｜ 次回更新 **—**"
+                " ｜ 再確認 **—**"
+            )
+            continue
+
+        run_text = timing["run_text"]
+
+        availability_text = (
+            format_model_time(
+                timing["availability"]
+            )
+        )
+
+        fetch_text = format_model_time(
+            timing["latest_fetch"]
+        )
+
+        next_run_text = format_model_time(
+            timing["next_run"]
+        )
+
+        next_available_text = (
+            format_model_time(
+                timing[
+                    "next_availability"
+                ]
+            )
+        )
+
+        recheck = timing["recheck"]
+
+        if recheck is None:
+            recheck_text = "—"
+
+        elif now_jst >= recheck:
+            recheck_text = (
+                "今（更新確認可）"
+            )
+
+        else:
+            recheck_text = (
+                f"{format_model_time(recheck)}以降"
+                f"（{format_wait_time(recheck, now_jst)}）"
+            )
+
+        st.markdown(
+            f"**{model_name}**　"
+            f"使用中 **{run_text} run**"
+            f" ｜ API反映 {availability_text}"
+            f" ｜ アプリ取得 {fetch_text}"
+            f"  \n次回 **{next_run_text} run**"
+            f" → API反映目安 "
+            f"**{next_available_text}頃**"
+            f" ｜ 再確認 "
+            f"**{recheck_text}**"
+        )
+
+    st.caption(
+        "run＝その予報計算の基準時刻。"
+        "「使用中」は、この画面の雲量データを取得した時点のrunです。"
+        "次回API反映は直近の反映時刻＋通常更新周期から算出した目安。"
+        f"Open-Meteoの反映差を考慮して{MODEL_UPDATE_SAFETY_MINUTES}分待ち、"
+        "さらに既存の30分予報キャッシュが切れる時刻も考慮して"
+        "「再確認」を表示しています。"
+    )
 
 
 # -----------------------------
